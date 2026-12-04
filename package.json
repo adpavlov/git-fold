@@ -2,8 +2,13 @@
   "name": "git-fold",
   "displayName": "Git Fold",
   "description": "Fold selected working-tree or staged changes into an older commit without touching other changes",
-  "publisher": "local",
+  "publisher": "adpavlov",
   "version": "0.1.3",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/adpavlov/git-fold.git" },
+  "bugs": { "url": "https://github.com/adpavlov/git-fold/issues" },
+  "homepage": "https://github.com/adpavlov/git-fold#readme",
+  "keywords": ["git", "fixup", "amend", "rebase", "squash", "fold"],
   "engines": { "vscode": "^1.90.0" },
   "categories": ["SCM Providers"],
   "main": "./out/extension.js",
@@ -33,7 +38,8 @@
   "scripts": {
     "compile": "tsc -p .",
     "test": "node test/run.mjs",
-    "package": "vsce package --allow-missing-repository --skip-license"
+    "vscode:prepublish": "npm run compile",
+    "package": "vsce package"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
