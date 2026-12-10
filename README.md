@@ -1,6 +1,6 @@
 # Git Fold
 
-Fold selected working-tree or staged changes into an older (unpushed) commit without touching other changes.
+Fold selected working-tree or staged changes into an older (unpushed) commit, or edit the message of an unpushed commit, without touching other changes.
 
 ## Usage
 
@@ -15,6 +15,16 @@ From the title bar or the Command Palette, the flow is:
 1. If anything is staged, choose "Staged changes" to fold exactly what is staged, or "Choose files…". If nothing is staged, the file picker opens directly.
 2. Select one or more files to fold (skipped for "Staged changes").
 3. Select the target commit by its message. Only unpushed commits are listed. When files were selected, the commit that last touched them is listed first and marked "last touched these files".
+
+## Edit a commit message
+
+Rewrite the full message (subject and body) of an unpushed commit. Start the command from one of three entry points:
+
+- The edit icon in the Source Control title bar.
+- Right-click a commit in the Source Control Graph and choose "Edit Commit Message…".
+- The Command Palette command "Git Fold: Edit Commit Message…".
+
+The message opens in an editor tab. Save to apply it, or close the tab without saving to cancel. Lines starting with `#` are kept. As with folding, only unpushed commits after the last merge can be edited, and uncommitted changes are left exactly as they were.
 
 ## How it works
 

@@ -244,10 +244,14 @@ function shellQuote(s: string): string {
   return "'" + s.replace(/'/g, "'\\''") + "'";
 }
 
-export async function fold(opts: FoldOptions): Promise<FoldResult> {
-  const root = opts.root;
-  const log = opts.log;
-  const g = (args: string[], env?: NodeJS.ProcessEnv) => run(root, args, { env, log });
+interface Preflight {
+  targetSha: string;
+  origHead: string;
+  n: number;
+}
+
+async function preflight(root: string, target: string, log?: Log): Promise<Preflight> {
+  const g = (args: string[]) => run(root, args, { log });
   const gm = (args: string[]) => must(root, args, { log });
 
   const prog = await inProgress(root);
@@ -257,9 +261,9 @@ export async function fold(opts: FoldOptions): Promise<FoldResult> {
   if ((await g(['symbolic-ref', '-q', 'HEAD'])).code !== 0) {
     throw new Error('HEAD is detached; check out a branch first');
   }
-  const tr = await g(['rev-parse', '--verify', `${opts.target}^{commit}`]);
+  const tr = await g(['rev-parse', '--verify', `${target}^{commit}`]);
   if (tr.code !== 0) {
-    throw new Error(`target ${opts.target} is not a commit`);
+    throw new Error(`target ${target} is not a commit`);
   }
   const targetSha = tr.stdout.trim();
   if ((await g(['merge-base', '--is-ancestor', targetSha, 'HEAD'])).code !== 0) {
@@ -273,6 +277,131 @@ export async function fold(opts: FoldOptions): Promise<FoldResult> {
   if (merges) {
     throw new Error('merge commits between target and HEAD are not supported');
   }
+  const origHead = (await gm(['rev-parse', 'HEAD'])).trim();
+  const n = parseInt((await gm(['rev-list', '--count', `${targetSha}..HEAD`])).trim(), 10);
+  return { targetSha, origHead, n };
+}
+
+async function restoreRepo(
+  root: string,
+  log: Log | undefined,
+  origHead: string,
+  stashed: boolean,
+  extra?: (attempt: (args: string[]) => Promise<void>) => Promise<void>
+): Promise<string[]> {
+  const problems: string[] = [];
+  const attempt = async (args: string[], fatal: boolean) => {
+    const r = await run(root, args, { log });
+    if (r.code !== 0 && fatal) {
+      problems.push(`git ${args.join(' ')}: ${(r.stderr || r.stdout).trim()}`);
+    }
+  };
+  await attempt(['rebase', '--abort'], false);
+  await attempt(['reset', '-q', '--soft', origHead], true);
+  if (extra) {
+    await extra((args) => attempt(args, true));
+  }
+  if (stashed) {
+    await attempt(['stash', 'pop', '--index'], true);
+  }
+  return problems;
+}
+
+interface RewriteOptions {
+  root: string;
+  log?: Log;
+  pre: Preflight;
+  head: string[];
+  label: string;
+  message?: string;
+  extraRestore?: (attempt: (args: string[]) => Promise<void>) => Promise<void>;
+}
+
+async function rewriteHistory(o: RewriteOptions): Promise<FoldResult> {
+  const { root, log, pre } = o;
+  const g = (args: string[], env?: NodeJS.ProcessEnv) => run(root, args, { env, log });
+  const gm = (args: string[]) => must(root, args, { log });
+
+  let stashed = false;
+  let tmpDir: string | undefined;
+  let rebaseErr = '';
+  let ok = false;
+  try {
+    const dirty = (await gm(['status', '--porcelain=v1', '--untracked-files=no'])).trim();
+    if (dirty) {
+      await gm(['stash', 'push', '-m', 'git-fold']);
+      stashed = true;
+    }
+    const commits = (await gm(['rev-list', '--reverse', `${pre.targetSha}..${pre.origHead}`]))
+      .split('\n')
+      .filter(Boolean);
+    const todo = [...o.head, ...commits.map((c) => `pick ${c}`)].join('\n') + '\n';
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-fold-'));
+    const todoFile = path.join(tmpDir, 'todo');
+    fs.writeFileSync(todoFile, todo);
+    let editor = ':';
+    if (o.message !== undefined) {
+      const msgFile = path.join(tmpDir, 'message');
+      fs.writeFileSync(msgFile, o.message + '\n');
+      editor = `cp ${shellQuote(msgFile)}`;
+    }
+    const hasParent = (await g(['rev-parse', '--verify', '-q', `${pre.targetSha}^`])).code === 0;
+    const rebaseArgs = ['rebase', '-i', '--no-autosquash', '--no-update-refs', '--no-autostash'];
+    rebaseArgs.push(...(hasParent ? [`${pre.targetSha}^`] : ['--root']));
+    const cfg = o.message !== undefined ? ['-c', 'commit.cleanup=whitespace'] : [];
+    const r = await g([...cfg, ...rebaseArgs], {
+      GIT_SEQUENCE_EDITOR: `cp ${shellQuote(todoFile)}`,
+      GIT_EDITOR: editor
+    });
+    if (r.code !== 0) {
+      rebaseErr = (r.stderr + '\n' + r.stdout).trim();
+    } else {
+      ok = true;
+    }
+  } catch (e) {
+    rebaseErr = (e as Error).message;
+  } finally {
+    if (tmpDir) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  if (!ok) {
+    const problems = await restoreRepo(root, log, pre.origHead, stashed, o.extraRestore);
+    throw new Error(
+      `${rebaseErr}\nThe repository was restored to its previous state.` +
+        (problems.length ? '\nRestore problems:\n' + problems.join('\n') : '')
+    );
+  }
+
+  if (stashed) {
+    const stashSha = (await g(['rev-parse', 'stash@{0}'])).stdout.trim();
+    const p = await g(['stash', 'pop', '--index']);
+    if (p.code !== 0) {
+      throw new Error(
+        `The ${o.label} succeeded but the other changes could not be restored and remain in the stash (stash@{0} ${stashSha}): ${(p.stderr || p.stdout).trim()}`
+      );
+    }
+  }
+
+  const newHead = (await gm(['rev-parse', 'HEAD'])).trim();
+  const newTarget = (await gm(['rev-parse', `HEAD~${pre.n}`])).trim();
+  return { newTarget, newHead };
+}
+
+export async function commitMessage(root: string, sha: string): Promise<string> {
+  const out = await must(root, ['log', '-1', '--format=%B', sha]);
+  return out.replace(/\s+$/, '');
+}
+
+export async function fold(opts: FoldOptions): Promise<FoldResult> {
+  const root = opts.root;
+  const log = opts.log;
+  const g = (args: string[]) => run(root, args, { log });
+  const gm = (args: string[]) => must(root, args, { log });
+
+  const pre = await preflight(root, opts.target, log);
+  const { targetSha, origHead } = pre;
 
   const filesMode = opts.paths !== undefined;
   let paths: string[] = [];
@@ -304,37 +433,19 @@ export async function fold(opts: FoldOptions): Promise<FoldResult> {
     throw new Error('nothing is staged');
   }
 
-  const origHead = (await gm(['rev-parse', 'HEAD'])).trim();
-  const n = parseInt((await gm(['rev-list', '--count', `${targetSha}..HEAD`])).trim(), 10);
-
-  let stashed = false;
-  let tmpDir: string | undefined;
-
-  const restore = async (): Promise<string[]> => {
-    const problems: string[] = [];
-    const attempt = async (args: string[], fatal: boolean) => {
-      const r = await g(args);
-      if (r.code !== 0 && fatal) {
-        problems.push(`git ${args.join(' ')}: ${(r.stderr || r.stdout).trim()}`);
-      }
-    };
-    await attempt(['rebase', '--abort'], false);
-    await attempt(['reset', '-q', '--soft', origHead], true);
+  const extraRestore = async (attempt: (args: string[]) => Promise<void>) => {
     if (filesMode) {
       const tracked = paths.filter((p) => !untrackedPaths.includes(p));
       if (tracked.length) {
-        await attempt(['reset', '-q', origHead, '--', ...tracked], true);
+        await attempt(['reset', '-q', origHead, '--', ...tracked]);
       }
       for (const u of untrackedPaths) {
-        await attempt(['rm', '-q', '--cached', '--', u], true);
+        await attempt(['rm', '-q', '--cached', '--', u]);
       }
     }
-    if (stashed) {
-      await attempt(['stash', 'pop', '--index'], true);
-    }
-    return problems;
   };
 
+  let fixupSha: string;
   try {
     if (filesMode) {
       if (untrackedPaths.length) {
@@ -353,69 +464,45 @@ export async function fold(opts: FoldOptions): Promise<FoldResult> {
     } else {
       await gm(['commit', '--no-verify', '--no-gpg-sign', '-m', `fold! ${targetSha}`]);
     }
+    fixupSha = (await gm(['rev-parse', 'HEAD'])).trim();
   } catch (e) {
-    const problems = await restore();
+    const problems = await restoreRepo(root, log, origHead, false, extraRestore);
     throw new Error(
       `${(e as Error).message}\nThe repository was restored.` +
         (problems.length ? '\n' + problems.join('\n') : '')
     );
   }
 
-  let rebaseErr = '';
-  let ok = false;
-  try {
-    const fixupSha = (await gm(['rev-parse', 'HEAD'])).trim();
-    const dirty = (await gm(['status', '--porcelain=v1', '--untracked-files=no'])).trim();
-    if (dirty) {
-      await gm(['stash', 'push', '-m', 'git-fold']);
-      stashed = true;
-    }
-    const commits = (await gm(['rev-list', '--reverse', `${targetSha}..${origHead}`]))
-      .split('\n')
-      .filter(Boolean);
-    const todo = [`pick ${targetSha}`, `fixup ${fixupSha}`, ...commits.map((c) => `pick ${c}`)].join('\n') + '\n';
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-fold-'));
-    const todoFile = path.join(tmpDir, 'todo');
-    fs.writeFileSync(todoFile, todo);
-    const hasParent = (await g(['rev-parse', '--verify', '-q', `${targetSha}^`])).code === 0;
-    const rebaseArgs = ['rebase', '-i', '--no-autosquash', '--no-update-refs', '--no-autostash'];
-    rebaseArgs.push(...(hasParent ? [`${targetSha}^`] : ['--root']));
-    const r = await g(rebaseArgs, {
-      GIT_SEQUENCE_EDITOR: `cp ${shellQuote(todoFile)}`,
-      GIT_EDITOR: ':'
-    });
-    if (r.code !== 0) {
-      rebaseErr = (r.stderr + '\n' + r.stdout).trim();
-    } else {
-      ok = true;
-    }
-  } catch (e) {
-    rebaseErr = (e as Error).message;
-  } finally {
-    if (tmpDir) {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-  }
+  return rewriteHistory({
+    root,
+    log,
+    pre,
+    head: [`pick ${targetSha}`, `fixup ${fixupSha}`],
+    label: 'fold',
+    extraRestore
+  });
+}
 
-  if (!ok) {
-    const problems = await restore();
-    throw new Error(
-      `${rebaseErr}\nThe repository was restored to its previous state.` +
-        (problems.length ? '\nRestore problems:\n' + problems.join('\n') : '')
-    );
+export async function reword(opts: {
+  root: string;
+  target: string;
+  message: string;
+  log?: Log;
+}): Promise<FoldResult> {
+  const message = opts.message.replace(/\s+$/, '');
+  if (!message) {
+    throw new Error('commit message is empty');
   }
-
-  if (stashed) {
-    const stashSha = (await g(['rev-parse', 'stash@{0}'])).stdout.trim();
-    const p = await g(['stash', 'pop', '--index']);
-    if (p.code !== 0) {
-      throw new Error(
-        `The fold succeeded but the other changes could not be restored and remain in the stash (stash@{0} ${stashSha}): ${(p.stderr || p.stdout).trim()}`
-      );
-    }
+  const pre = await preflight(opts.root, opts.target, opts.log);
+  if (message === (await commitMessage(opts.root, pre.targetSha))) {
+    throw new Error('commit message is unchanged');
   }
-
-  const newHead = (await gm(['rev-parse', 'HEAD'])).trim();
-  const newTarget = (await gm(['rev-parse', `HEAD~${n}`])).trim();
-  return { newTarget, newHead };
+  return rewriteHistory({
+    root: opts.root,
+    log: opts.log,
+    pre,
+    head: [`reword ${pre.targetSha}`],
+    label: 'reword',
+    message
+  });
 }

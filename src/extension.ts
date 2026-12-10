@@ -1,14 +1,17 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import {
   CommitInfo,
   changedFiles,
+  commitMessage,
   fold,
   hasStaged,
   lastCommitTouching,
   recentCommits,
-  repoRoot
+  repoRoot,
+  reword
 } from './core';
 
 interface GitRepository {
@@ -130,7 +133,7 @@ async function chooseScope(
   return { paths: picked.map((p) => path.join(root, p.label)), count: picked.length };
 }
 
-async function chooseTarget(root: string, paths: string[] | undefined): Promise<CommitInfo | undefined> {
+async function eligibleCommits(root: string): Promise<CommitInfo[]> {
   const commits: CommitInfo[] = [];
   for (const c of await recentCommits(root, 100)) {
     if (c.isMerge || c.pushed) {
@@ -138,14 +141,77 @@ async function chooseTarget(root: string, paths: string[] | undefined): Promise<
     }
     commits.push(c);
   }
-  if (commits.length === 0) {
-    throw new Error('No unpushed commits to fold into');
-  }
-  const items: CommitItem[] = commits.map((c) => ({
+  return commits;
+}
+
+function toItems(commits: CommitInfo[]): CommitItem[] {
+  return commits.map((c) => ({
     label: `$(git-commit) ${c.subject}`,
     description: `${c.author}, ${c.date}`,
     commit: c
   }));
+}
+
+function commitIdArg(args: unknown[]): string | undefined {
+  for (const a of args) {
+    const id = a && typeof a === 'object' ? (a as { id?: unknown }).id : undefined;
+    if (typeof id === 'string' && /^[0-9a-f]{7,40}$/i.test(id)) {
+      return id;
+    }
+  }
+  return undefined;
+}
+
+function waitForEdit(file: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const subs: vscode.Disposable[] = [];
+    let seen = false;
+    const finish = (saved: boolean) => {
+      subs.forEach((d) => d.dispose());
+      resolve(saved);
+    };
+    const isOpen = () =>
+      vscode.window.tabGroups.all.some((g) =>
+        g.tabs.some((t) => t.input instanceof vscode.TabInputText && t.input.uri.fsPath === file)
+      );
+    subs.push(
+      vscode.workspace.onDidSaveTextDocument((d) => {
+        if (d.uri.fsPath === file) {
+          finish(true);
+        }
+      }),
+      vscode.workspace.onDidCloseTextDocument((d) => {
+        if (d.uri.fsPath === file) {
+          finish(false);
+        }
+      }),
+      vscode.window.tabGroups.onDidChangeTabs(() => {
+        if (isOpen()) {
+          seen = true;
+        } else if (seen) {
+          finish(false);
+        }
+      })
+    );
+  });
+}
+
+async function closeTab(file: string): Promise<void> {
+  for (const g of vscode.window.tabGroups.all) {
+    for (const t of g.tabs) {
+      if (t.input instanceof vscode.TabInputText && t.input.uri.fsPath === file) {
+        await vscode.window.tabGroups.close(t);
+      }
+    }
+  }
+}
+
+async function chooseTarget(root: string, paths: string[] | undefined): Promise<CommitInfo | undefined> {
+  const commits = await eligibleCommits(root);
+  if (commits.length === 0) {
+    throw new Error('No unpushed commits to fold into');
+  }
+  const items = toItems(commits);
   if (paths) {
     const last = await lastCommitTouching(root, paths);
     const idx = items.findIndex((i) => i.commit.sha === last);
@@ -211,6 +277,85 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   });
   context.subscriptions.push(cmd);
+
+  const editCmd = vscode.commands.registerCommand('gitFold.editCommitMessage', async (...args: unknown[]) => {
+    let rootForRefresh: string | undefined;
+    let tmpDir: string | undefined;
+    try {
+      const root = await resolveRoot(args, []);
+      if (!root) {
+        return;
+      }
+      rootForRefresh = root;
+      const commits = await eligibleCommits(root);
+      const wanted = commitIdArg(args);
+      let target: CommitInfo | undefined;
+      if (wanted) {
+        const w = wanted.toLowerCase();
+        target = commits.find((c) => c.sha.startsWith(w));
+        if (!target) {
+          vscode.window.showErrorMessage('Git Fold: only unpushed commits after the last merge can be edited');
+          return;
+        }
+      } else {
+        if (commits.length === 0) {
+          throw new Error('No unpushed commits to edit');
+        }
+        const picked = await vscode.window.showQuickPick(toItems(commits), {
+          placeHolder: 'Select the commit whose message to edit',
+          matchOnDescription: true
+        });
+        if (!picked) {
+          return;
+        }
+        target = picked.commit;
+      }
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-fold-msg-'));
+      const file = path.join(tmpDir, 'COMMIT_EDITMSG');
+      fs.writeFileSync(file, (await commitMessage(root, target.sha)) + '\n');
+      const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(file));
+      const waiting = waitForEdit(doc.uri.fsPath);
+      await vscode.window.showTextDocument(doc, { preview: false });
+      vscode.window.showInformationMessage('Edit the message, then save to apply or close the tab to cancel');
+      if (!(await waiting)) {
+        return;
+      }
+      await closeTab(doc.uri.fsPath);
+      const message = fs.readFileSync(file, 'utf8');
+      out.appendLine(`--- edit message of ${target.short} ${target.subject}`);
+      const t = target;
+      await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: 'Git Fold: rewriting history…' },
+        () =>
+          reword({
+            root,
+            target: t.sha,
+            message,
+            log: (l) => out.appendLine(l)
+          })
+      );
+      const subject = message.trim().split('\n')[0];
+      vscode.window.showInformationMessage(`Updated message of "${subject}"`);
+      await refreshRepo(root);
+    } catch (e) {
+      const msg = (e as Error).message;
+      if (msg === 'commit message is unchanged') {
+        vscode.window.showInformationMessage('Commit message unchanged');
+        return;
+      }
+      out.appendLine(`ERROR: ${msg}`);
+      out.show(true);
+      vscode.window.showErrorMessage(`Git Fold: ${msg.split('\n')[0]}`);
+      if (rootForRefresh) {
+        await refreshRepo(rootForRefresh);
+      }
+    } finally {
+      if (tmpDir) {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+  });
+  context.subscriptions.push(editCmd);
 }
 
 export function deactivate(): void {}

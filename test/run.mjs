@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -9,7 +10,7 @@ const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
 const core = require(path.join(here, '..', 'out', 'core.js'));
 
-const SCRATCH = '/private/tmp/claude-502/s/907050177715/scratchpad';
+const SCRATCH = os.tmpdir();
 
 function sh(dir, ...args) {
   return execFileSync('git', args, {
@@ -306,6 +307,113 @@ test('l) helpers: changedFiles, hasStaged, recentCommits, lastCommitTouching', a
   assert.equal(commits[0].pushed, false);
   assert.equal(await core.lastCommitTouching(dir, ['b.txt']), rev(dir, 'HEAD~2'));
   assert.equal(await core.repoRoot(path.join(dir, 'sp ace')), fs.realpathSync(dir));
+});
+
+function authored(dir, subject, n) {
+  sh(dir, 'add', '-A');
+  execFileSync('git', ['commit', '-q', '--no-verify', '-m', subject], {
+    cwd: dir,
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: `Author ${n}`,
+      GIT_AUTHOR_EMAIL: `author${n}@example.com`,
+      GIT_AUTHOR_DATE: `2020-01-0${n}T10:00:00+0100`,
+      GIT_COMMITTER_DATE: `2021-02-0${n}T10:00:00+0100`
+    }
+  });
+}
+
+function authorsRepo() {
+  const dir = makeRepo();
+  write(dir, 'e.txt', lines('e'));
+  authored(dir, 'c5\n\nbody five', 5);
+  write(dir, 'f.txt', lines('f'));
+  authored(dir, 'c6\n\nbody six\nmore six', 6);
+  return dir;
+}
+
+function meta(dir) {
+  return sh(dir, 'log', '--format=%an|%ae|%aI|%B%x00').split('\0').map((x) => x.trim());
+}
+
+function trees(dir) {
+  return sh(dir, 'log', '--format=%T').trim().split('\n');
+}
+
+test('m) reword HEAD commit', async () => {
+  const dir = makeRepo();
+  const res = await core.reword({ root: dir, target: rev(dir, 'HEAD'), message: 'new subject\n\nnew body\n\n' });
+  assert.equal(await core.commitMessage(dir, 'HEAD'), 'new subject\n\nnew body');
+  assert.equal(res.newTarget, res.newHead);
+  assert.equal(rev(dir, 'HEAD'), res.newHead);
+  assert.deepEqual(subjects(dir), ['new subject', 'c3', 'c2', 'c1']);
+  assert.ok(!rebaseInProgress(dir));
+  assert.equal(sh(dir, 'stash', 'list').trim(), '');
+});
+
+test('n) reword older commit keeps later commits, trees and authors', async () => {
+  const dir = authorsRepo();
+  const target = rev(dir, 'HEAD~2');
+  const treesBefore = trees(dir);
+  const metaBefore = meta(dir);
+  const res = await core.reword({ root: dir, target, message: 'c4 reworded\n\nlonger body\nsecond line' });
+  assert.equal(await core.commitMessage(dir, res.newTarget), 'c4 reworded\n\nlonger body\nsecond line');
+  assert.equal(rev(dir, 'HEAD~2'), res.newTarget);
+  assert.deepEqual(trees(dir), treesBefore);
+  const after = meta(dir);
+  assert.deepEqual(
+    after.filter((_, i) => i !== 2),
+    metaBefore.filter((_, i) => i !== 2)
+  );
+  const hdr = (m) => m.split('|').slice(0, 3).join('|');
+  assert.equal(hdr(after[2]), hdr(metaBefore[2]));
+  assert.ok(after[0].includes('Author 6|author6@example.com|2020-01-06T10:00:00+01:00'));
+  assert.ok(after[1].includes('c5\n\nbody five'));
+  assert.ok(after[0].includes('c6\n\nbody six\nmore six'));
+});
+
+test('o) reword preserves staged, unstaged and untracked changes', async () => {
+  const dir = makeRepo();
+  addNoise(dir);
+  const before = snapshot(dir);
+  const res = await core.reword({ root: dir, target: rev(dir, 'HEAD~2'), message: 'c2 renamed' });
+  assert.deepEqual(snapshot(dir), before);
+  assert.ok(sh(dir, 'diff', '--cached', '--name-only').includes('o2.txt'));
+  assert.equal(sh(dir, 'stash', 'list').trim(), '');
+  assert.equal(await core.commitMessage(dir, res.newTarget), 'c2 renamed');
+  assert.ok(!rebaseInProgress(dir));
+});
+
+test('p) reword keeps lines starting with #', async () => {
+  const dir = makeRepo();
+  const message = '# heading first\n\nbody\n# comment-like line\n\n  indented\n#';
+  const res = await core.reword({ root: dir, target: rev(dir, 'HEAD~1'), message });
+  assert.equal(await core.commitMessage(dir, res.newTarget), message);
+});
+
+test('q) reword unchanged message throws', async () => {
+  const dir = makeRepo();
+  const orig = rev(dir, 'HEAD');
+  await assert.rejects(core.reword({ root: dir, target: 'HEAD~1', message: 'c3\n\n' }), /commit message is unchanged/);
+  await assert.rejects(core.reword({ root: dir, target: 'HEAD~1', message: '  \n' }), /commit message is empty/);
+  assert.equal(rev(dir, 'HEAD'), orig);
+});
+
+test('r) reword with merge in range throws, nothing changed', async () => {
+  const dir = makeRepo();
+  const target = rev(dir, 'HEAD~2');
+  sh(dir, 'checkout', '-q', '-b', 'side', 'HEAD~1');
+  write(dir, 'side.txt', 'side\n');
+  commit(dir, 'side commit');
+  sh(dir, 'checkout', '-q', 'main');
+  sh(dir, 'merge', '-q', '--no-ff', '--no-edit', 'side');
+  addNoise(dir);
+  const before = snapshot(dir);
+  const orig = rev(dir, 'HEAD');
+  await assert.rejects(core.reword({ root: dir, target, message: 'other' }), /merge commits between target and HEAD/);
+  assert.equal(rev(dir, 'HEAD'), orig);
+  assert.deepEqual(snapshot(dir), before);
+  assert.equal(sh(dir, 'stash', 'list').trim(), '');
 });
 
 let failed = 0;

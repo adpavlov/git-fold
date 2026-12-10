@@ -1,9 +1,9 @@
 {
   "name": "git-fold",
   "displayName": "Git Fold",
-  "description": "Fold selected working-tree or staged changes into an older commit without touching other changes",
+  "description": "Fold selected working-tree or staged changes into an older commit, and edit the message of unpushed commits, without touching other changes",
   "publisher": "adpavlov",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "license": "MIT",
   "repository": { "type": "git", "url": "https://github.com/adpavlov/git-fold.git" },
   "bugs": { "url": "https://github.com/adpavlov/git-fold/issues" },
@@ -21,17 +21,28 @@
         "title": "Fold Changes into Commit…",
         "category": "Git Fold",
         "icon": "$(fold)"
+      },
+      {
+        "command": "gitFold.editCommitMessage",
+        "title": "Edit Commit Message…",
+        "category": "Git Fold",
+        "icon": "$(edit)"
       }
     ],
     "menus": {
       "commandPalette": [
-        { "command": "gitFold.foldIntoCommit" }
+        { "command": "gitFold.foldIntoCommit" },
+        { "command": "gitFold.editCommitMessage" }
       ],
       "scm/resourceState/context": [
         { "command": "gitFold.foldIntoCommit", "when": "scmProvider == git", "group": "1_modification" }
       ],
       "scm/title": [
-        { "command": "gitFold.foldIntoCommit", "when": "scmProvider == git", "group": "navigation" }
+        { "command": "gitFold.foldIntoCommit", "when": "scmProvider == git", "group": "navigation" },
+        { "command": "gitFold.editCommitMessage", "when": "scmProvider == git", "group": "navigation" }
+      ],
+      "scm/historyItem/context": [
+        { "command": "gitFold.editCommitMessage", "when": "scmProvider == git", "group": "1_modification" }
       ]
     }
   },
