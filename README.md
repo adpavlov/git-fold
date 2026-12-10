@@ -18,10 +18,9 @@ From the title bar or the Command Palette, the flow is:
 
 ## Edit a commit message
 
-Rewrite the full message (subject and body) of an unpushed commit. Start the command from one of three entry points:
+Rewrite the full message (subject and body) of an unpushed commit. Start the command from one of two entry points:
 
 - The edit icon in the Source Control title bar.
-- Right-click a commit in the Source Control Graph and choose "Edit Commit Message…".
 - The Command Palette command "Git Fold: Edit Commit Message…".
 
 The message opens in an editor tab. Save to apply it, or close the tab without saving to cancel. Lines starting with `#` are kept. As with folding, only unpushed commits after the last merge can be edited, and uncommitted changes are left exactly as they were.

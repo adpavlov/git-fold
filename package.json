@@ -3,7 +3,7 @@
   "displayName": "Git Fold",
   "description": "Fold selected working-tree or staged changes into an older commit, and edit the message of unpushed commits, without touching other changes",
   "publisher": "adpavlov",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "license": "MIT",
   "repository": { "type": "git", "url": "https://github.com/adpavlov/git-fold.git" },
   "bugs": { "url": "https://github.com/adpavlov/git-fold/issues" },
@@ -40,9 +40,6 @@
       "scm/title": [
         { "command": "gitFold.foldIntoCommit", "when": "scmProvider == git", "group": "navigation" },
         { "command": "gitFold.editCommitMessage", "when": "scmProvider == git", "group": "navigation" }
-      ],
-      "scm/historyItem/context": [
-        { "command": "gitFold.editCommitMessage", "when": "scmProvider == git", "group": "1_modification" }
       ]
     }
   },

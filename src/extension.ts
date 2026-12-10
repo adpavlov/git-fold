@@ -152,16 +152,6 @@ function toItems(commits: CommitInfo[]): CommitItem[] {
   }));
 }
 
-function commitIdArg(args: unknown[]): string | undefined {
-  for (const a of args) {
-    const id = a && typeof a === 'object' ? (a as { id?: unknown }).id : undefined;
-    if (typeof id === 'string' && /^[0-9a-f]{7,40}$/i.test(id)) {
-      return id;
-    }
-  }
-  return undefined;
-}
-
 function waitForEdit(file: string): Promise<boolean> {
   return new Promise((resolve) => {
     const subs: vscode.Disposable[] = [];
@@ -288,28 +278,17 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       rootForRefresh = root;
       const commits = await eligibleCommits(root);
-      const wanted = commitIdArg(args);
-      let target: CommitInfo | undefined;
-      if (wanted) {
-        const w = wanted.toLowerCase();
-        target = commits.find((c) => c.sha.startsWith(w));
-        if (!target) {
-          vscode.window.showErrorMessage('Git Fold: only unpushed commits after the last merge can be edited');
-          return;
-        }
-      } else {
-        if (commits.length === 0) {
-          throw new Error('No unpushed commits to edit');
-        }
-        const picked = await vscode.window.showQuickPick(toItems(commits), {
-          placeHolder: 'Select the commit whose message to edit',
-          matchOnDescription: true
-        });
-        if (!picked) {
-          return;
-        }
-        target = picked.commit;
+      if (commits.length === 0) {
+        throw new Error('No unpushed commits to edit');
       }
+      const picked = await vscode.window.showQuickPick(toItems(commits), {
+        placeHolder: 'Select the commit whose message to edit',
+        matchOnDescription: true
+      });
+      if (!picked) {
+        return;
+      }
+      const target = picked.commit;
       tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-fold-msg-'));
       const file = path.join(tmpDir, 'COMMIT_EDITMSG');
       fs.writeFileSync(file, (await commitMessage(root, target.sha)) + '\n');
@@ -323,13 +302,12 @@ export function activate(context: vscode.ExtensionContext): void {
       await closeTab(doc.uri.fsPath);
       const message = fs.readFileSync(file, 'utf8');
       out.appendLine(`--- edit message of ${target.short} ${target.subject}`);
-      const t = target;
       await vscode.window.withProgress(
         { location: vscode.ProgressLocation.Notification, title: 'Git Fold: rewriting history…' },
         () =>
           reword({
             root,
-            target: t.sha,
+            target: target.sha,
             message,
             log: (l) => out.appendLine(l)
           })
